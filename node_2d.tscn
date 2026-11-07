@@ -1,0 +1,12 @@
+[gd_scene format=3 uid="uid://ciqex0llvo7tn"]
+
+[ext_resource type="Script" uid="uid://bismkfb1w0xmm" path="res://node_2d.gd" id="1_0e48y"]
+[ext_resource type="Script" uid="uid://6b82nj0tr6f2" path="res://node_3d.gd" id="2_epypp"]
+
+[node name="Node2D" type="Node2D" unique_id=298035261]
+script = ExtResource("1_0e48y")
+
+[node name="CharacterBody2D" type="CharacterBody2D" parent="." unique_id=58037028]
+
+[node name="Node3D" type="Node3D" parent="." unique_id=1061644529]
+script = ExtResource("2_epypp")

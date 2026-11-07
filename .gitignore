@@ -1,0 +1,27 @@
+# Godot 4+ specific ignores
+.godot/
+/android/
+
+# Exports / builds
+/build/
+/export/
+*.pck
+*.exe
+*.apk
+*.aab
+*.x86_64
+*.dmg
+*.zip
+
+# Godot Live Collab: copies of files overwritten/deleted by other people, temporary transfer files
+.glc_backup/
+*.glc_tmp
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
