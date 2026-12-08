@@ -3,8 +3,10 @@ class_name GLCLanDiscovery
 extends RefCounted
 ## Finds Live Collab sessions on the local network (LAN, Radmin VPN, Hamachi, ZeroTier...).
 ##
-## * A peer that is not in a session broadcasts a tiny UDP query every QUERY_INTERVAL_MS on every local
-##   network interface (one socket bound per interface, so VPN adapters such as Radmin are included).
+## * While someone is LOOKING for sessions (the Join dialog or the Session tab is open, see keep_browsing)
+##   and not in a session, a tiny UDP query is broadcast every QUERY_INTERVAL_MS on every local network
+##   interface (one socket bound per interface, so VPN adapters such as Radmin are included). An idle
+##   editor sends nothing.
 ## * A host listens on GLCProtocol.DISCOVERY_PORT and answers (unicast) with the session name, project
 ##   and port, only to LAN/VPN addresses. Nothing is sent outside the local network.
 
@@ -28,6 +30,16 @@ var _senders: Array = []            # PacketPeerUDP, one per local interface add
 var _last_query_ms: int = -100000
 var _last_iface_ms: int = -100000
 var _last_listen_try_ms: int = -100000
+var _browse_until_ms: int = 0
+
+## Look for sessions for the next `seconds` (the UI calls this while the list of sessions is visible).
+func keep_browsing(seconds: float = 4.0) -> void:
+	var until := Time.get_ticks_msec() + int(seconds * 1000.0)
+	if until > _browse_until_ms:
+		_browse_until_ms = until
+
+func is_browsing() -> bool:
+	return not _senders.is_empty()
 
 func _init(p_session: GLCSessionManager) -> void:
 	session = p_session
@@ -52,7 +64,7 @@ func process() -> void:
 	else:
 		_close_listener()
 	# ---- browsing side: look for hosts while we are not in a session
-	var browsing := not session.is_active_session and session.state not in ["connecting", "authenticating"]
+	var browsing := now < _browse_until_ms and not session.is_active_session and session.state not in ["connecting", "authenticating"]
 	if browsing:
 		if _senders.is_empty() or now - _last_iface_ms > IFACE_REFRESH_MS:
 			_last_iface_ms = now

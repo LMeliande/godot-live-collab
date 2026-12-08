@@ -31,7 +31,9 @@ var _last_sel_sig: String = ""
 var _last_p2: Vector2 = Vector2.INF
 var _last_cam_sig: String = ""
 var _tree_dirty: bool = true
-var _highlighted: Array = []          # [TreeItem, original color]
+## Instance ids of the Scene dock TreeItems we coloured. Ids, not the items: the dock rebuilds its tree
+## and frees them, and a freed object must never be held in a typed variable (that is a runtime error).
+var _highlighted: Array = []
 var _last_refresh_ms: int = 0
 var _last_highlight_ms: int = 0
 var _last_overlay_poke_ms: int = 0
@@ -313,10 +315,10 @@ func _find_tree_in(n: Node) -> Tree:
 	return null
 
 func _clear_tree_highlights() -> void:
-	for e in _highlighted:
-		var item: TreeItem = e[0]
-		if is_instance_valid(item):
-			item.clear_custom_bg_color(0)
+	for id in _highlighted:
+		var item: Object = instance_from_id(int(id))   # null once the dock freed it
+		if item is TreeItem:
+			(item as TreeItem).clear_custom_bg_color(0)
 	_highlighted.clear()
 
 func _update_tree_highlights() -> void:
@@ -346,7 +348,7 @@ func _walk_tree(item: TreeItem, wanted: Dictionary) -> void:
 	var md: Variant = item.get_metadata(0)
 	if md != null and wanted.has(str(md)):
 		item.set_custom_bg_color(0, wanted[str(md)])
-		_highlighted.append([item, null])
+		_highlighted.append(item.get_instance_id())
 	var c := item.get_first_child()
 	while c != null:
 		_walk_tree(c, wanted)

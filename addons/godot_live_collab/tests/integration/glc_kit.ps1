@@ -1,17 +1,24 @@
-﻿# Windows/PowerShell version of the integration kit (two real headless editors talking over ENet).
+# Windows/PowerShell version of the integration kit (two real headless editors talking over ENet).
 #
 #   powershell -ExecutionPolicy Bypass -File glc_kit.ps1 -Godot C:\path\Godot_v4.7.2-stable_win64_console.exe
 #   powershell -ExecutionPolicy Bypass -File glc_kit.ps1 -Godot ... -Scenarios tree_basic,files_sync
+#   powershell -ExecutionPolicy Bypass -File glc_kit.ps1 -Godot ... -Scenarios real_project -HostProject C:\jogos\MeuJogo -ClientProject empty
 #
 # It builds two throw-away projects (A = host, B = client) with the addon + the test driver, runs every
 # scenario with both editors at the same time and prints PASS/FAIL per scenario.
+# With -HostProject a COPY of a real project is the host (and -ClientProject another copy, or "empty" for a
+# brand-new project with only the addon); the originals are never touched, each scenario starts from a
+# fresh copy. -StrictErrors fails a scenario when a Live Collab script error shows up in either Output.
 param(
 	[Parameter(Mandatory = $true)][string]$Godot,
-	[string[]]$Scenarios = @("net_echo", "tree_basic", "props_concurrent", "names_concurrent", "client_edits", "late_join", "big_subtree", "script_concurrent", "files_sync", "empty_join", "files_live", "tree_live", "script_attach", "tree_edge", "instance_reload", "discovery", "dock_check"),
+	[string[]]$Scenarios = @("net_echo", "tree_basic", "props_concurrent", "names_concurrent", "client_edits", "late_join", "big_subtree", "script_concurrent", "files_sync", "empty_join", "files_live", "tree_live", "script_attach", "tree_edge", "instance_reload", "discovery", "dock_check", "offline_merge", "concurrent_save", "ui_chat", "settings_merge", "handoff", "handoff_cancel", "big_file", "conflict_gui", "presence_highlight"),
 	[string]$WorkDir = (Join-Path $env:TEMP "glc_kit"),
 	[int]$Timeout = 150,
 	[switch]$Rebuild,
-	[switch]$Gui   # real editor windows (rendering, CodeEdit drawing, dialogs) instead of --headless
+	[switch]$Gui,  # real editor windows (rendering, CodeEdit drawing, dialogs) instead of --headless
+	[string]$HostProject = "",
+	[string]$ClientProject = "empty",
+	[switch]$StrictErrors
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,7 +34,7 @@ function Reset-Project([string]$P) {
 	Set-Content -Encoding ascii -NoNewline -Path (Join-Path $P "project.godot") -Value $ProjectGodot
 	Set-Content -Encoding ascii -NoNewline -Path (Join-Path $P "main.tscn") -Value "[gd_scene format=3]`n`n[node name=`"Main`" type=`"Node2D`"]`n`n[node name=`"Player`" type=`"Sprite2D`" parent=`".`"]`nposition = Vector2(10, 20)`n`n[node name=`"UI`" type=`"Control`" parent=`".`"]`nlayout_mode = 3`nanchors_preset = 0`n"
 	Set-Content -Encoding ascii -NoNewline -Path (Join-Path $P "player.gd") -Value "extends Node2D`n`nvar speed := 10`n`nfunc _ready():`n`tprint(speed)`n"
-	foreach ($x in @("res_extra", ".glc_backup", "shared", "live", "emptydir", "client_only.txt", "from_client.txt", ".godot\glc_manifest_cache.json", "other.tscn", "enemy.tscn", "scripts", "art", "levels", "empty_folder", "game.gd", "game.gd.uid", ".godot\editor\editor_layout.cfg", "attached.gd", "attached.gd.uid", "ui_script.gd", "ui_script.gd.uid", "second.gd", "second.gd.uid", "ui.gd", "ui.gd.uid", "main.gd", "main.gd.uid")) {
+	foreach ($x in @("res_extra", ".glc_backup", "shared", "live", "emptydir", "client_only.txt", "from_client.txt", ".godot\glc_manifest_cache.json", ".godot\glc", "other.tscn", "enemy.tscn", "scripts", "art", "levels", "empty_folder", "game.gd", "game.gd.uid", ".godot\editor\editor_layout.cfg", "attached.gd", "attached.gd.uid", "ui_script.gd", "ui_script.gd.uid", "second.gd", "second.gd.uid", "ui.gd", "ui.gd.uid", "main.gd", "main.gd.uid")) {
 		$t = Join-Path $P $x
 		if (Test-Path $t) { Remove-Item -Recurse -Force $t }
 	}
@@ -53,9 +60,48 @@ function New-TestProject([string]$P) {
 	if (-not $p0.WaitForExit(120000)) { $p0.Kill() }
 }
 
+## A fresh copy of a real project (its imported cache included, its Live Collab state and backups not),
+## with this addon + the test driver enabled. "empty": a brand-new project with only the addon.
+function Copy-RealProject([string]$Src, [string]$P, [string]$Name) {
+	if (Test-Path $P) { Remove-Item -Recurse -Force $P }
+	if ($Src -eq "empty") {
+		New-Item -ItemType Directory -Force (Join-Path $P "addons") | Out-Null
+		Set-Content -Encoding ascii -NoNewline -Path (Join-Path $P "project.godot") -Value ($ProjectGodot -replace 'GLC Test', $Name)
+	} else {
+		# (the sync base in .godot\glc is kept: the copy is in the same state as the original)
+		$null = robocopy $Src $P /E /NFL /NDL /NJH /NJS /NP /XD (Join-Path $Src ".glc_backup") (Join-Path $Src ".godot\glc\logs") (Join-Path $Src ".godot\glc\incoming") (Join-Path $Src ".git")
+		$pg = Join-Path $P "project.godot"
+		$txt = [IO.File]::ReadAllText($pg)
+		$plug = '"res://addons/godot_live_collab/plugin.cfg", "res://addons/glc_driver/plugin.cfg"'
+		if ($txt -match '(?m)^enabled=PackedStringArray\((.*)\)\s*$') {
+			$txt = [regex]::Replace($txt, '(?m)^enabled=PackedStringArray\((.*)\)\s*$', "enabled=PackedStringArray($plug)")
+		} else {
+			$txt += "`n[editor_plugins]`n`nenabled=PackedStringArray($plug)`n"
+		}
+		[IO.File]::WriteAllText($pg, $txt, (New-Object Text.UTF8Encoding $false))
+		foreach ($x in @(".godot\editor\editor_layout.cfg", ".godot\glc_manifest_cache.json")) {
+			$t = Join-Path $P $x
+			if (Test-Path $t) { Remove-Item -Force $t }
+		}
+	}
+	Copy-Addon $P
+	if (-not (Test-Path (Join-Path $P ".godot"))) {
+		# first start imports the project (class cache, uid files)
+		$p0 = Start-Process -FilePath $Godot -ArgumentList @("--headless", "--editor", "--path", "`"$P`"", "--quit-after", "200") -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $WorkDir "import.log") -RedirectStandardError (Join-Path $WorkDir "import.err")
+		if (-not $p0.WaitForExit(240000)) { $p0.Kill() }
+	}
+}
+
+$script:AddonErrors = @{}
+
 function Invoke-Pair([string]$Scenario, [int]$Port) {
 	$A = Join-Path $WorkDir "A"; $B = Join-Path $WorkDir "B"
-	foreach ($P in @($A, $B)) { Reset-Project $P; Copy-Addon $P }
+	if ($HostProject) {
+		Copy-RealProject $HostProject $A "Host"
+		Copy-RealProject $ClientProject $B "Novo Projeto"
+	} else {
+		foreach ($P in @($A, $B)) { Reset-Project $P; Copy-Addon $P }
+	}
 	if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 	New-Item -ItemType Directory -Force $OutDir | Out-Null
 	$t0 = [double]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) / 1000.0 + 20
@@ -64,8 +110,10 @@ function Invoke-Pair([string]$Scenario, [int]$Port) {
 	foreach ($role in @("host", "client")) {
 		$P = if ($role -eq "host") { $A } else { $B }
 		$json = Join-Path $OutDir "$role.json"
-		$mode = if ($Gui) { @("--windowed", "--resolution", "1100x700", "--position", $(if ($role -eq "host") { "0,0" } else { "1120,0" })) } else { @("--headless") }
-		$argl = $mode + @("--editor", "--path", "`"$P`"", "--quit-after", "100000", "--", "--glc-role=$role", "--glc-scenario=$Scenario", "--glc-port=$Port", "--glc-t0=$t0s", "--glc-out=`"$json`"")
+		# (@(...) around the whole if: a one-element array returned by `if` collapses into a plain string, and
+		# string + array would glue every argument into one, so Godot would start with a window and no project)
+		$mode = @(if ($Gui) { "--windowed", "--resolution", "1100x700", "--position", $(if ($role -eq "host") { "0,0" } else { "1120,0" }) } else { "--headless" })
+		$argl = @($mode) + @("--editor", "--path", "`"$P`"", "--quit-after", "100000", "--", "--glc-role=$role", "--glc-scenario=$Scenario", "--glc-port=$Port", "--glc-t0=$t0s", "--glc-out=`"$json`"")
 		$procs += Start-Process -FilePath $Godot -ArgumentList $argl -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $OutDir "$role.log") -RedirectStandardError (Join-Path $OutDir "$role.err")
 		Start-Sleep -Milliseconds 500
 	}
@@ -82,6 +130,16 @@ function Invoke-Pair([string]$Scenario, [int]$Port) {
 		}
 		$errs = $lines | Where-Object { $_ -match "SCRIPT ERROR|^ERROR|Invalid|Nonexistent|Parse Error" -and $_ -notmatch "Couldn't open directory|still in use at exit|!_is_active" } | Select-Object -Unique -First 8
 		foreach ($e in $errs) { Write-Host "  [$role] $e" -ForegroundColor DarkYellow }
+		# errors raised by the addon itself (the "at:" line after a SCRIPT ERROR names the script)
+		$ours = 0
+		for ($i = 0; $i -lt $lines.Count; $i++) {
+			if ($lines[$i] -match "SCRIPT ERROR|^ERROR") {
+				$ctx = (@($lines[$i]) + @($lines[($i + 1)..([Math]::Min($i + 2, $lines.Count - 1))])) -join " "
+				if ($ctx -match "godot_live_collab" -or $lines[$i] -match "\[Live Collab\]") { $ours += 1 }
+			}
+		}
+		$script:AddonErrors[$role] = $ours
+		if ($ours -gt 0) { Write-Host "  [$role] $ours erro(s) do Live Collab no Output" -ForegroundColor Red }
 	}
 }
 
@@ -95,6 +153,10 @@ function Compare-Result() {
 	$h = Read-Result "host"; $c = Read-Result "client"
 	$ok = [bool]$h.ok -and [bool]$c.ok
 	Write-Host ("  host ok: {0} {1} | client ok: {2} {3}" -f $h.ok, $h.why, $c.ok, $c.why)
+	if ($StrictErrors -and (([int]$script:AddonErrors["host"]) + ([int]$script:AddonErrors["client"])) -gt 0) {
+		$ok = $false
+		Write-Host "    Live Collab errors in the Output (-StrictErrors)                FAIL <<<<<<"
+	}
 	foreach ($side in @(@("host", $h), @("client", $c))) {
 		$r = $side[1]
 		if ($r.checks) {
@@ -146,7 +208,7 @@ function Compare-Result() {
 
 New-Item -ItemType Directory -Force $WorkDir | Out-Null
 $A = Join-Path $WorkDir "A"; $B = Join-Path $WorkDir "B"
-if ($Rebuild -or -not (Test-Path (Join-Path $A "project.godot"))) {
+if (-not $HostProject -and ($Rebuild -or -not (Test-Path (Join-Path $A "project.godot")))) {
 	Write-Host "Building test projects in $WorkDir ..."
 	New-TestProject $A
 	if (Test-Path $B) { Remove-Item -Recurse -Force $B }
@@ -161,7 +223,7 @@ foreach ($sc in $Scenarios) {
 	Invoke-Pair $sc $port
 	$ok = Compare-Result
 	$results[$sc] = $ok
-	if ($ok) { Write-Host "--> PASS" -ForegroundColor Green } else { Write-Host "--> FAIL" -ForegroundColor Red; Copy-Item -Recurse $OutDir (Join-Path $WorkDir "fail_$sc") -Force }
+	if ($ok) { Write-Host "--> PASS" -ForegroundColor Green } else { Write-Host "--> FAIL" -ForegroundColor Red; $fd = Join-Path $WorkDir "fail_$sc"; if (Test-Path $fd) { Remove-Item -Recurse -Force $fd }; Copy-Item -Recurse $OutDir $fd -Force }
 }
 Write-Host ""
 foreach ($k in $results.Keys) { Write-Host ("{0,-22} {1}" -f $k, $(if ($results[$k]) { "PASS" } else { "FAIL" })) }

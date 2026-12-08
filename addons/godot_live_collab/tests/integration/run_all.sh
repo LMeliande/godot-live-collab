@@ -4,7 +4,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 export GODOT="${GODOT:-godot}"
 W="${WORKDIR:-${TMPDIR:-/tmp}/glc_kit}"; mkdir -p "$W"
 bash "$HERE/make_proj.sh" "$W/A" && cp -r "$W/A" "$W/B.tmp" && rm -rf "$W/B" && mv "$W/B.tmp" "$W/B"
-SCENARIOS="${SCENARIOS:-tree_basic props_concurrent names_concurrent client_edits late_join big_subtree script_concurrent files_sync empty_join files_live tree_live tree_edge instance_reload discovery}"
+SCENARIOS="${SCENARIOS:-tree_basic props_concurrent names_concurrent client_edits late_join big_subtree script_concurrent files_sync empty_join files_live tree_live tree_edge instance_reload discovery offline_merge concurrent_save ui_chat settings_merge handoff handoff_cancel big_file conflict_gui presence_highlight}"
 fail=0
 for sc in $SCENARIOS; do
   echo "=== $sc"

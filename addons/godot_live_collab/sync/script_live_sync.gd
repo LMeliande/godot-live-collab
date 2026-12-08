@@ -93,6 +93,65 @@ func process(delta: float) -> void:
 func is_live_managed(path: String) -> bool:
 	return docs.has(path)
 
+## func(path) -> bool: false while the file layer is still reconciling this script (GLCFileSync.live_gate)
+var gate: Callable = Callable()
+
+## Host: the file `path` was replaced on disk by a version the session accepted (merge, offline work,
+## an external editor on another machine...). The live text follows it as an ordinary edit, so everybody
+## editing it converges, and the tab is saved (no "modified on disk" prompt later).
+func reload_from_disk(path: String) -> void:
+	if not session.is_hosting or not FileAccess.file_exists(path):
+		return
+	var text := FileAccess.get_file_as_string(path).replace("\r\n", "\n")
+	var d: Doc = docs.get(path, null)
+	if d != null and d.state == "synced" and d.editor != null and is_instance_valid(d.editor):
+		_flush_local(d)
+		if d.editor.text != text:
+			var op := GLCTextOT.from_diff(d.editor.text, text)
+			d.applying = true
+			d.editor.begin_complex_operation()
+			_apply_op_raw(d, op, d.editor.text)
+			d.editor.end_complex_operation()
+			d.applying = false
+			if d.editor.text != text:
+				d.applying = true
+				d.editor.text = text
+				d.applying = false
+			_flush_local(d)   # shadow (old) -> editor (new): one operation for everybody
+		_save_for_remote(path, d.shadow.hash(), false)
+		return
+	var sd: GLCTextOT.Server = server_docs.get(path, null)
+	if sd != null and sd.text != text:
+		var applied := sd.apply_local(GLCTextOT.from_diff(sd.text, text))
+		if applied != null:
+			stats["ops_sent"] += 1
+			session.submit(0, GLCProtocol.D_OP, {"path": path, "rev": sd.revision(), "op": applied.to_array()})
+
+## Host: true when the live text of `path` differs from the file on disk.
+func is_dirty(path: String) -> bool:
+	var disk := FileAccess.get_file_as_string(path).replace("\r\n", "\n") if FileAccess.file_exists(path) else ""
+	var d: Doc = docs.get(path, null)
+	if d != null and d.editor != null and is_instance_valid(d.editor):
+		return d.editor.text != disk
+	var sd: GLCTextOT.Server = server_docs.get(path, null)
+	return sd != null and sd.text != disk
+
+## Host: writes the live text of `path` to disk now (the file layer then announces it).
+func save_open(path: String) -> void:
+	var d: Doc = docs.get(path, null)
+	if d != null and d.state == "synced":
+		_flush_local(d)
+		_save_for_remote(path, d.shadow.hash(), false)
+		return
+	var sd: GLCTextOT.Server = server_docs.get(path, null)
+	if sd != null:
+		# nobody shows it in an editor here, so writing the file directly is safe
+		var f := FileAccess.open(path, FileAccess.WRITE)
+		if f != null:
+			f.store_string(sd.text)
+			f.close()
+			saved_remotely.emit(path)
+
 func open_paths() -> Array:
 	return docs.keys()
 
@@ -124,6 +183,8 @@ func _scan_editors() -> void:
 		var already := bound != null and bound.editor == base
 		if not already and (base as CodeEdit).text.is_empty() and not scr.source_code.is_empty():
 			continue   # tab not filled in yet (lazy loading): bind it on a later scan
+		if bound == null and gate.is_valid() and not bool(gate.call(path)):
+			continue   # the file layer is still reconciling this script: bound afterwards
 		live[path] = true
 		var d: Doc = docs.get(path, null)
 		if d == null or d.editor != base:
@@ -275,8 +336,7 @@ func _on_d_state(sender: int, p: Dictionary, _meta: Dictionary) -> void:
 
 func _resync_doc(d: Doc, why: String) -> void:
 	stats["resyncs"] += 1
-	if verbose:
-		push_warning("[GLC] ressincronizando script %s (%s)" % [d.path, why])
+	GLCLog.info("scripts", "Ressincronizando %s (%s)" % [d.path.get_file(), why], "resync:" + d.path)
 	if session.is_hosting:
 		var sd: GLCTextOT.Server = server_docs.get(d.path, null)
 		if sd != null:

@@ -1,6 +1,18 @@
 #!/bin/bash
-# Restores the pristine test files (the editor saves open scripts when it quits).
+# Restores the pristine test files (the editor saves open scripts when it quits; scenarios change project
+# settings, write files and keep merge state). Mirrors Reset-Project in glc_kit.ps1.
 P="$1"
+cat > "$P/project.godot" <<'EOP'
+; Engine configuration file.
+config_version=5
+
+[application]
+config/name="GLC Test"
+config/features=PackedStringArray("4.7")
+
+[editor_plugins]
+enabled=PackedStringArray("res://addons/godot_live_collab/plugin.cfg", "res://addons/glc_driver/plugin.cfg")
+EOP
 cat > "$P/main.tscn" <<'EOS'
 [gd_scene format=3]
 
@@ -21,4 +33,8 @@ var speed := 10
 func _ready():
 	print(speed)
 EOS
-rm -rf "$P/res_extra" "$P/.glc_backup" "$P/shared" "$P/live" "$P/emptydir" "$P/client_only.txt" "$P/from_client.txt" "$P/.godot/glc_manifest_cache.json" "$P/other.tscn" "$P/enemy.tscn" "$P/scripts" "$P/art" "$P/levels" "$P/empty_folder" "$P/game.gd" "$P/game.gd.uid" "$P/.godot/editor/editor_layout.cfg"
+for x in res_extra .glc_backup shared live emptydir client_only.txt from_client.txt .godot/glc_manifest_cache.json .godot/glc \
+	other.tscn enemy.tscn scripts art levels empty_folder game.gd game.gd.uid .godot/editor/editor_layout.cfg \
+	attached.gd attached.gd.uid ui_script.gd ui_script.gd.uid second.gd second.gd.uid ui.gd ui.gd.uid main.gd main.gd.uid; do
+	rm -rf "$P/$x"
+done

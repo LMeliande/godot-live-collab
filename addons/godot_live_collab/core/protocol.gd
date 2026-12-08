@@ -3,7 +3,7 @@ class_name GLCProtocol
 extends RefCounted
 ## Wire format, ids, path rules and small helpers shared by every module.
 
-const VERSION := 4   # bump whenever peers with different versions must not mix
+const VERSION := 5   # bump whenever peers with different versions must not mix
 const DEFAULT_PORT := 24680
 ## UDP port used to find sessions on the local network (LAN / Radmin VPN / Hamachi...).
 const DISCOVERY_PORT := 24679
@@ -27,6 +27,11 @@ const C_SUB := "c.sub"
 const C_UNSUB := "c.unsub"
 const C_INFO := "c.info"        # peer -> host: presence-level info (active scene, open scripts...)
 const C_NOTICE := "c.notice"    # host -> peers: human readable event (toast / activity log)
+const C_HANDOFF_PREP := "c.hprep"   # host -> peers: the host is about to change, save your open work
+const C_HANDOFF := "c.hand"         # host -> peers: {to, ip, port, name} the session continues there
+const C_HANDOFF_ACK := "c.hack"     # peer -> host: handover message received (the new host: ready)
+const C_HANDOFF_CANCEL := "c.hcan"  # host -> peers: the handover did not happen, stay here
+const C_HANDOFF_COMMIT := "c.hcom"  # host -> peers: go (the new host opens, the others follow it)
 # scene model (sequenced ops are in GLCSceneModel: s.add s.del s.ren s.mov s.set s.res)
 const S_OPEN := "s.open"        # client -> host: I bound this scene
 const S_STATE := "s.state"      # host -> client: full snapshot

@@ -95,6 +95,30 @@ func class_default(cls: String, prop: String) -> Variant:
 		d[prop] = ClassDB.class_get_property_default_value(cls, prop)
 	return d[prop]
 
+## True when `path` can be loaded right now without the engine printing errors: the resource and
+## everything it depends on (a few levels deep) are already here / imported. Files still on their way
+## would otherwise make every retry print "file not found" / "failed loading resource" to the Output.
+static func can_load(path: String, depth: int = 0) -> bool:
+	if ResourceLoader.has_cached(path):
+		return true
+	if not ResourceLoader.exists(path):
+		return false
+	if depth >= 3:
+		return true
+	for dep in ResourceLoader.get_dependencies(path):
+		var parts := String(dep).split("::")
+		var dp := parts[2] if parts.size() >= 3 else parts[0]
+		if dp.is_empty() and parts[0].begins_with("uid://"):
+			var id := ResourceUID.text_to_id(parts[0])
+			if not ResourceUID.has_id(id):
+				return false
+			dp = ResourceUID.get_id_path(id)
+		if dp.is_empty() or not dp.begins_with("res://"):
+			continue
+		if not can_load(dp, depth + 1):
+			return false
+	return true
+
 ## Instance roots (a node that instances another scene) inherit their values from that scene: those are
 ## their "defaults", so only real overrides are replicated (and a change of the instanced scene shows up).
 var _inst_base_cache: Dictionary = {}   # scene path -> {prop: value}
@@ -109,7 +133,7 @@ func instance_base(obj: Object) -> Dictionary:
 	if _inst_base_cache.has(path):
 		return _inst_base_cache[path]
 	var base := {}
-	if is_allowed_resource_path(path) and ResourceLoader.exists(path):
+	if is_allowed_resource_path(path) and can_load(path):
 		var ps: Variant = load(path)
 		if ps is PackedScene:
 			# an inherited scene stores only its own overrides: walk down to the first base scene and
@@ -274,7 +298,7 @@ func decode(v: Variant, ctx: Dictionary, depth: int = 0) -> Variant:
 				var path: String = String(d.get("path", ""))
 				if not is_allowed_resource_path(path):
 					return null
-				if ResourceLoader.exists(path):
+				if can_load(path):
 					var loaded: Resource = load(path)
 					if loaded != null:
 						return loaded
@@ -288,7 +312,7 @@ func decode(v: Variant, ctx: Dictionary, depth: int = 0) -> Variant:
 				for e in d.get("v", []):
 					items.append(decode(e, ctx, depth + 1))
 				var script: Variant = null
-				if String(d.get("s", "")) != "" and is_allowed_resource_path(String(d["s"])) and ResourceLoader.exists(String(d["s"])):
+				if String(d.get("s", "")) != "" and is_allowed_resource_path(String(d["s"])) and can_load(String(d["s"])):
 					script = load(String(d["s"]))
 				return Array(items, int(d.get("t", TYPE_NIL)), StringName(String(d.get("c", ""))), script)
 			"dict":

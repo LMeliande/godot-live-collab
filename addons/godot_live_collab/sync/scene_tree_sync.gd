@@ -276,6 +276,11 @@ func uid_for(node: Node) -> String:
 		return ""
 	return b.uid_by_iid.get(node.get_instance_id(), "")
 
+## func(path) -> bool: false while the file layer is still reconciling this scene (see GLCFileSync.live_gate)
+var gate: Callable = Callable()
+## host: scenes replaced on disk whose fresh model must be sent to everybody once it is seeded
+var _reseed_notify: Dictionary = {}
+
 func _scan_open_scenes() -> void:
 	var live := {}
 	for r in EditorInterface.get_open_scene_roots():
@@ -285,6 +290,8 @@ func _scan_open_scenes() -> void:
 		live[path] = r
 		var b: Binding = bindings.get(path, null)
 		if b == null:
+			if gate.is_valid() and not bool(gate.call(path)):
+				continue   # (bound once the reconcile of this file is done)
 			_bind(r)
 		elif b.root != r or not is_instance_valid(b.root):
 			# scene was reloaded from disk (new root object): rebind
@@ -312,6 +319,9 @@ func _bind(root: Node) -> void:
 			b.state = "synced"
 			_refresh_sweep(b)
 			scene_synced.emit(path)
+			if _reseed_notify.has(path):
+				_reseed_notify.erase(path)
+				_broadcast_replaced(path, m)
 			if verbose:
 				print("[GLC] host seeded model for ", path, " (", m.size(), " nodes)")
 		else:
@@ -349,6 +359,60 @@ func _unbind(path: String, notify: bool) -> void:
 		else:
 			_maybe_drop_model(path)
 	scene_unsynced.emit(path)
+
+## Host: `path` was replaced on disk by a version the session accepted (a merge, offline work...).
+## The live state is rebuilt FROM THE FILE: the open scene is reloaded, a new model is seeded and sent
+## to everybody editing it (they keep a backup of what they had). The old model is never re-applied.
+func host_replace_from_disk(path: String) -> void:
+	if not session.is_hosting:
+		return
+	var b: Binding = bindings.get(path, null)
+	models.erase(path)
+	_seed_waiters.erase(path)
+	if b != null:
+		_unbind(path, false)
+		_reseed_notify[path] = true
+		EditorInterface.reload_scene_from_path(path)
+		_scan_open_scenes()   # binds the reloaded root now (seeds the new model, sends it)
+		return
+	if session.subscribers_of("scene:" + path).is_empty():
+		return
+	var m := _seed_model_from_disk(path)
+	if m != null:
+		models[path] = m
+		_broadcast_replaced(path, m)
+
+func _broadcast_replaced(path: String, m: GLCSceneModel) -> void:
+	var snap := m.snapshot()
+	for peer in session.subscribers_of("scene:" + path):
+		if int(peer) != 1 and session.peers.has(int(peer)):
+			session.send_to(int(peer), GLCProtocol.S_STATE, {"scene": path, "snapshot": snap, "replaced": true})
+
+## Host: true when the open copy of `path` has edits not saved to disk.
+func is_dirty(path: String) -> bool:
+	return Array(EditorInterface.get_unsaved_scenes()).has(path)
+
+## Host: saves the open copy of `path` (the current tab directly, otherwise every open scene).
+func save_open(path: String) -> void:
+	var root := EditorInterface.get_edited_scene_root()
+	if root != null and root.scene_file_path == path:
+		EditorInterface.save_scene()
+	else:
+		EditorInterface.save_all_scenes()
+
+## Copy of what an open scene looks like right now, before the session replaces it.
+func _backup_open_scene(b: Binding) -> String:
+	if b.root == null or not is_instance_valid(b.root):
+		return ""
+	var ps := PackedScene.new()
+	if ps.pack(b.root) != OK:
+		return ""
+	var stamp := Time.get_datetime_string_from_system().replace(":", "-").replace("T", "_")
+	var dst := "res://.glc_backup/%s/%s" % [stamp, b.path.trim_prefix("res://")]
+	DirAccess.make_dir_recursive_absolute(dst.get_base_dir())
+	if ResourceSaver.save(ps, dst) != OK:
+		return ""
+	return dst
 
 func _maybe_drop_model(path: String) -> void:
 	if not session.is_hosting:
@@ -576,6 +640,11 @@ func _on_s_state(_sender: int, p: Dictionary, _meta: Dictionary) -> void:
 	var snap2: Variant = p.get("snapshot", null)
 	if not (snap2 is Dictionary):
 		return
+	if p.get("replaced", false) and b.state == "synced":
+		# the host replaced this scene with a new version of the file (a merge / someone's offline work):
+		# what is on screen now is kept as a backup first
+		var bk := _backup_open_scene(b)
+		activity.emit("%s foi substituída por uma versão nova%s" % [path.get_file(), (" (a anterior está em " + bk + ")") if not bk.is_empty() else ""])
 	b.replica.reset_from_snapshot(snap2)
 	b.model = b.replica.model
 	b.model.scene_path = path
@@ -589,9 +658,7 @@ func request_resync(b: Binding, reason: String = "") -> void:
 	if session.is_hosting or not session.is_active_session:
 		return
 	stats["resyncs"] += 1
-	if verbose:
-		push_warning("[GLC] ressincronizando %s (%s)" % [b.path, reason])
-	activity.emit("Ressincronizando %s" % b.path.get_file())
+	GLCLog.info("cenas", "Ressincronizando %s%s" % [b.path.get_file(), (" (" + reason + ")") if not reason.is_empty() else ""], "resync:" + b.path)
 	b.state = "waiting"
 	b.replica.pending.clear()
 	session.send_to(1, GLCProtocol.S_OPEN, {"scene": b.path})
@@ -1052,8 +1119,8 @@ func _flush_structure(b: Binding) -> void:
 		# a NEW parent that adopted nodes from the doomed subtree is created (and they moved) first too
 		var early_adds: Array = []
 		for a in adds:
-			var an: Node = a[0]
-			if is_instance_valid(an) and _subtree_adopts_from(b, an, del_set):
+			# (validity first: a freed node in a typed variable is a runtime error)
+			if is_instance_valid(a[0]) and _subtree_adopts_from(b, a[0] as Node, del_set):
 				early_adds.append(a)
 		for a in early_adds:
 			adds.erase(a)
@@ -1118,9 +1185,9 @@ func _flush_structure(b: Binding) -> void:
 ## Adds a new node (with its new subtree) and then moves under it the existing nodes it adopted.
 ## Returns the uid of the added node ("" if nothing was submitted).
 func _submit_add(b: Binding, a: Array) -> String:
-	var node: Node = a[0]
-	if not is_instance_valid(node):
+	if not is_instance_valid(a[0]):
 		return ""
+	var node: Node = a[0]
 	var existing: String = b.uid_by_iid.get(node.get_instance_id(), "")
 	if not existing.is_empty() and b.model.has_node(existing):
 		return ""
@@ -1442,7 +1509,7 @@ func _create_node(b: Binding, uid: String, rec: Dictionary) -> Node:
 	if not inst.is_empty() and not GLCPropertyResourceSync.is_allowed_resource_path(inst):
 		inst = ""
 	if not inst.is_empty():
-		if ResourceLoader.exists(inst):
+		if GLCPropertyResourceSync.can_load(inst):
 			var ps: Variant = load(inst)
 			if ps is PackedScene:
 				node = (ps as PackedScene).instantiate(PackedScene.GEN_EDIT_STATE_INSTANCE)
@@ -1607,7 +1674,7 @@ func _retry_unresolved(b: Binding) -> void:
 			continue
 		b.retry[uid] = attempts + 1
 		var inst: String = b.fallback_inst.get(uid, "")
-		if not inst.is_empty() and ResourceLoader.exists(inst):
+		if not inst.is_empty() and GLCPropertyResourceSync.can_load(inst):
 			_flush_local(b)   # (the replacement reprojects nodes that reference it)
 			if not b.model.has_node(uid):
 				continue
@@ -1672,32 +1739,51 @@ func on_scene_file_changed(path: String) -> void:
 		return   # a scene open here is synchronized live, not through its file
 	if not ResourceLoader.exists(path):
 		return
-	ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REPLACE)
-	codec.invalidate_instance_bases()
+	# Only a scene something here already uses is loaded again. Loading every scene that arrives would
+	# load its scripts and textures too early - while a whole project is still arriving its class_names
+	# are not registered and its images not imported yet (errors in the Output, wasted work).
+	var used := ResourceLoader.has_cached(path)
 	var depends_cache := {}
-	var reloaded := 0
+	var targets: Array = []   # [binding, uid, inst]
 	for b in bindings.values():
 		if b.state != "synced" or b.model == null:
 			continue
-		_flush_local(b)   # our pending edits go out before nodes are rebuilt / reprojected
 		for uid in b.model.nodes.keys():
 			if not b.model.has_node(uid):
 				continue
 			var inst := String(b.model.nodes[uid]["inst"])
 			if inst.is_empty() or b.fallback_inst.has(uid):
 				continue
-			if inst != path and not _scene_depends_on(inst, path, depends_cache, 0):
+			if inst != path and not _scene_depends_on(inst, path, depends_cache, 0, false):
 				continue
 			if b.node_of_uid(uid) != null:
-				_replace_fallback(b, uid, inst)   # (also reprojects the nodes that reference it)
-				reloaded += 1
+				targets.append([b, uid, inst])
+	if targets.is_empty() and not used:
+		return   # nobody uses it here: whoever loads it later reads the new file
+	ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REPLACE)
+	# then the scenes in between, so instancing them uses the new file
+	var reload_memo := {}
+	for t in targets:
+		if String(t[2]) != path:
+			_scene_depends_on(String(t[2]), path, reload_memo, 0, true)
+	codec.invalidate_instance_bases()
+	var reloaded := 0
+	var flushed := {}
+	for t in targets:
+		var b: Binding = t[0]
+		if not flushed.has(b):
+			flushed[b] = true
+			_flush_local(b)   # our pending edits go out before nodes are rebuilt / reprojected
+		if b.model.has_node(t[1]) and b.node_of_uid(t[1]) != null:
+			_replace_fallback(b, t[1], t[2])   # (also reprojects the nodes that reference it)
+			reloaded += 1
 	if reloaded > 0:
 		_inspector_refresh_pending = true
 		activity.emit("%s atualizada em %d instância(s)" % [path.get_file(), reloaded])
 
 ## True if scene `scene` instances `target`, directly or through other scenes (each level is refreshed
 ## in the resource cache so that instantiating `scene` uses the new `target`).
-func _scene_depends_on(scene: String, target: String, memo: Dictionary, depth: int) -> bool:
+func _scene_depends_on(scene: String, target: String, memo: Dictionary, depth: int, reload: bool = true) -> bool:
 	if memo.has(scene):
 		return memo[scene]
 	memo[scene] = false   # cycle guard
@@ -1711,11 +1797,11 @@ func _scene_depends_on(scene: String, target: String, memo: Dictionary, depth: i
 			dpath = ResourceUID.get_id_path(ResourceUID.text_to_id(dpath)) if ResourceUID.has_id(ResourceUID.text_to_id(dpath)) else dpath
 		if dpath == target or String(dep).contains(target):
 			hit = true
-		elif GLCProtocol.is_scene_ext(dpath) and _scene_depends_on(dpath, target, memo, depth + 1):
+		elif GLCProtocol.is_scene_ext(dpath) and _scene_depends_on(dpath, target, memo, depth + 1, reload):
 			hit = true
 		if hit:
 			break
-	if hit:
+	if hit and reload:
 		ResourceLoader.load(scene, "", ResourceLoader.CACHE_MODE_REPLACE)
 	memo[scene] = hit
 	return hit

@@ -23,6 +23,12 @@ const DEFAULTS := {
 	"responsive_background": true,
 	"open_host_scene": true,
 	"verbose": false,
+	## clean three-way merges of conflicting files are applied by themselves (a backup is always kept)
+	"auto_merge": true,
+	## joining / reconnecting saves the open scenes and scripts first, so your latest work is merged
+	"save_before_join": true,
+	## the short guide (Live Collab ▸ Ajuda) was shown once
+	"welcome_shown": false,
 }
 
 static func get_value(key: String) -> Variant:

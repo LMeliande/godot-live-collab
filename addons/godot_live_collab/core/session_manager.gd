@@ -22,6 +22,16 @@ signal peers_changed()
 signal peer_joined(peer_id: int, info: Dictionary)
 signal peer_left(peer_id: int, info: Dictionary)
 signal log_line(text: String, level: int)
+## The host is about to change (planned handover): save the open work now.
+signal handoff_prepare()
+## The session moves to `new_host_name`; `me` = this editor becomes the host.
+signal handoff_started(new_host_name: String, me: bool)
+
+const HANDOFF_SAVE_DELAY_S := 2.0     # everybody saves before the move
+const HANDOFF_CLOSE_DELAY_S := 0.8    # the handover message reaches everybody before the old host closes
+const HANDOFF_REJOIN_DELAY_S := 1.5   # the new host needs a moment to open the port
+const HANDOFF_HOST_TIMEOUT_MS := 15000
+const HANDOFF_ACK_TIMEOUT_MS := 4000  # everybody confirms the handover message (the new host must)
 
 const AUTH_TIMEOUT_S := 10.0
 const PEER_TIMEOUT_MS := 25000
@@ -77,6 +87,8 @@ var _reconnecting: bool = false
 var _no_retry: bool = false
 var _closing: bool = false
 var _bulk_delta: float = 0.016
+## Planned handover in progress on this editor: {} | {role: "new_host", port, pw, until} | {role: "client"}
+var _handoff: Dictionary = {}
 ## SceneMultiplayer emits several signals from inside poll(); dropping the last reference to it there
 ## is a use-after-free. Old instances are parked here and released at the start of the next frame.
 var _graveyard: Array = []
@@ -129,7 +141,7 @@ func submit(op_id: int, t: String, payload: Dictionary, on_ack: Callable = Calla
 		return false
 	var reg: Variant = _handlers.get(t)
 	if reg == null:
-		push_warning("GLC: submit of unregistered type " + t)
+		GLCLog.error("sessão", "tipo de mensagem não registrado: " + t, "unreg:" + t)
 		return false
 	if is_hosting:
 		seq += 1
@@ -268,7 +280,150 @@ func _connect_with(a: Dictionary) -> int:
 ## The user left on purpose: never reconnect.
 func leave(reason: String = "você saiu") -> void:
 	_join_args = {}
+	_handoff = {}
 	close_session(reason)
+
+# =========================================================================== host handover
+
+## Host: hands the session over to `peer_id` (planned migration). Everybody saves the open work, the new
+## host opens a session with the same port and password, and the others (this editor included) join it;
+## the usual join reconcile / merge brings everyone back in step. Returns "" or why it cannot be done.
+func hand_over(peer_id: int) -> String:
+	if not is_hosting or not is_active_session:
+		return "só o host pode passar a sessão"
+	if peer_id == 1 or not peers.has(peer_id):
+		return "essa pessoa não está na sessão"
+	if not _handoff.is_empty():
+		return "uma troca de host já está em andamento"
+	var ip := String(peers[peer_id].get("ip", ""))
+	if ip.is_empty():
+		ip = peer_address(peer_id)
+	if ip.is_empty():
+		return "endereço de %s desconhecido" % peer_name(peer_id)
+	var hid := GLCProtocol.new_uid()
+	_handoff = {"role": "old_host", "id": hid}
+	_run_handover({"id": hid, "to": peer_id, "ip": ip, "port": session_port, "name": peer_name(peer_id)})
+	return ""
+
+func _run_handover(target: Dictionary) -> void:
+	var peer_id := int(target["to"])
+	var hid := String(target["id"])
+	_log("Passando o host para %s…" % target["name"])
+	for pid in peers.keys():
+		if pid != 1:
+			_send(pid, {"t": GLCProtocol.C_HANDOFF_PREP, "p": target}, true)
+	handoff_prepare.emit()
+	await get_tree().create_timer(HANDOFF_SAVE_DELAY_S).timeout
+	if not is_hosting or not peers.has(peer_id) or _handoff.get("id", "") != hid:
+		_handoff = {}
+		_log("Troca de host cancelada: %s não está mais na sessão" % target["name"], 1)
+		return
+	# phase 1 (proposal): everybody confirms they know where the session goes; the new host must confirm
+	_handoff["acks"] = {}
+	for pid in peers.keys():
+		if pid != 1:
+			_send(pid, {"t": GLCProtocol.C_HANDOFF, "p": target}, true)
+	var until := Time.get_ticks_msec() + HANDOFF_ACK_TIMEOUT_MS
+	while Time.get_ticks_msec() < until and is_hosting and peers.has(peer_id):
+		var missing := peers.keys().filter(func(pid): return pid != 1 and not (_handoff.get("acks", {}) as Dictionary).has(pid))
+		if missing.is_empty():
+			break
+		await get_tree().create_timer(0.1).timeout
+	var acks: Dictionary = _handoff.get("acks", {})
+	if not is_hosting or not peers.has(peer_id) or not acks.has(peer_id):
+		# the new host did not confirm (or left): nobody moves, the session goes on here
+		for pid in peers.keys():
+			if pid != 1:
+				_send(pid, {"t": GLCProtocol.C_HANDOFF_CANCEL, "p": {"id": hid}}, true)
+		_handoff = {}
+		_log("Troca de host cancelada: %s não confirmou" % target["name"], 1)
+		return
+	for pid in peers.keys():
+		if pid != 1 and not acks.has(pid):
+			_log("%s não confirmou a troca de host; vai precisar entrar de novo em %s" % [peer_name(pid), target["name"]], 1)
+	# phase 2 (commit): only now does the new host open and do the others follow it
+	for pid in peers.keys():
+		if pid != 1:
+			_send(pid, {"t": GLCProtocol.C_HANDOFF_COMMIT, "p": {"id": hid}}, true)
+	handoff_started.emit(String(target["name"]), false)
+	await get_tree().create_timer(HANDOFF_CLOSE_DELAY_S).timeout
+	var pw := session_password
+	var port := int(target["port"])
+	close_session("o host passou para " + String(target["name"]))
+	await get_tree().create_timer(HANDOFF_REJOIN_DELAY_S).timeout
+	if _handoff.get("role", "") != "old_host" or is_active_session:
+		return   # (you started something else meanwhile)
+	_handoff = {"role": "client"}
+	var err := join_session(String(target["ip"]), port, pw, local_name, local_color)
+	if err == OK:
+		_reconnecting = true   # the new host may still be opening the port: keep trying
+	else:
+		_handoff = {}
+
+## Client: what the host said about the handover. C_HANDOFF is only a proposal (confirmed with an ACK
+## carrying its id); nothing changes here until the matching C_HANDOFF_COMMIT arrives, so a lost
+## connection in between never makes anyone open a second session.
+func _on_handoff_message(t: String, p: Dictionary) -> void:
+	var hid := String(p.get("id", ""))
+	match t:
+		GLCProtocol.C_HANDOFF_PREP:
+			handoff_prepare.emit()
+		GLCProtocol.C_HANDOFF_CANCEL:
+			if not _handoff.is_empty() and (hid.is_empty() or _handoff.get("id", "") == hid):
+				if String(_handoff.get("role", "")) == "client" and _handoff.has("prev_address"):
+					_join_args["address"] = _handoff["prev_address"]
+					_join_args["port"] = _handoff["prev_port"]
+				_log("A troca de host foi cancelada; a sessão continua com o host atual", 1)
+				_handoff = {}
+		GLCProtocol.C_HANDOFF:
+			var to := int(p.get("to", 0))
+			var port := int(p.get("port", 0))
+			if hid.is_empty() or port < 1 or port > 65535 or mp == null:
+				return
+			if to == mp.get_unique_id():
+				_handoff = {"stage": "proposed", "id": hid, "role": "new_host", "port": port, "name": local_name}
+			else:
+				var ip := String(p.get("ip", ""))
+				if ip.is_empty() or ip.begins_with("127.") or ip == "::1":
+					ip = String(_join_args.get("address", ""))   # the new host is on the old host's machine
+				if lan_only and not GLCProtocol.is_lan_address(ip):
+					_log("Troca de host ignorada: %s não é um endereço de rede local/VPN" % ip, 1)
+					return
+				if _join_args.is_empty():
+					return
+				_handoff = {"stage": "proposed", "id": hid, "role": "client", "ip": ip, "port": port, "name": String(p.get("name", "?"))}
+			_send(1, {"t": GLCProtocol.C_HANDOFF_ACK, "p": {"id": hid}}, true)
+		GLCProtocol.C_HANDOFF_COMMIT:
+			if _handoff.get("stage", "") != "proposed" or _handoff.get("id", "") != hid:
+				return
+			var h := _handoff
+			if String(h["role"]) == "new_host":
+				# we become the host as soon as the old one closes
+				_handoff = {"role": "new_host", "id": hid, "port": int(h["port"]), "pw": session_password, "until": Time.get_ticks_msec() + HANDOFF_HOST_TIMEOUT_MS}
+				_log("O host passou a sessão para você: abrindo a sessão na porta %d…" % int(h["port"]))
+				handoff_started.emit(local_name, true)
+			else:
+				_handoff = {"role": "client", "id": hid, "prev_address": _join_args.get("address", ""), "prev_port": _join_args.get("port", int(h["port"]))}
+				_join_args["address"] = String(h["ip"])
+				_join_args["port"] = int(h["port"])
+				_log("A sessão vai continuar com %s (%s:%d)" % [String(h["name"]), String(h["ip"]), int(h["port"])])
+				handoff_started.emit(String(h["name"]), false)
+
+## New host: open the session (the old host may still be closing its port: retried for a few seconds).
+func _open_after_handover() -> void:
+	var h := _handoff
+	while not h.is_empty() and _handoff == h and Time.get_ticks_msec() < int(h["until"]):
+		if host_session(int(h["port"]), String(h["pw"]), local_name, local_color) == OK:
+			_handoff = {}
+			_log("Agora você é o host da sessão")
+			return
+		await get_tree().create_timer(0.5).timeout
+	if _handoff == h:
+		_handoff = {}
+		_fail("Não foi possível abrir a sessão na porta %d para assumir como host" % int(h["port"]), ERR_CANT_CREATE)
+
+func is_handing_over() -> bool:
+	return not _handoff.is_empty()
 
 func close_session(reason: String = "closed", allow_events: bool = true) -> void:
 	var was_active := is_active_session
@@ -334,7 +489,7 @@ func _on_peer_authenticating(id: int) -> void:
 	if is_hosting:
 		var addr := peer_address(id)
 		if lan_only and not addr.is_empty() and not GLCProtocol.is_lan_address(addr):
-			_log("Conexão de %s recusada: fora da rede local/VPN" % addr, 1)
+			_log("Conexão de %s recusada: fora da rede local/VPN" % addr, 1, "refused:" + addr)
 			_reject_auth(id, "o host só aceita conexões da rede local ou VPN (Radmin, Hamachi...)")
 			return
 		var nonce := GLCProtocol.random_bytes(16)
@@ -486,7 +641,11 @@ func _on_connected_to_server() -> void:
 	_last_rx[1] = Time.get_ticks_msec()
 	peers = {1: {"name": "host", "color": Color.WHITE, "rtt": 0, "host": true, "ip": String(_join_args.get("address", ""))}}
 	_set_state("connected", "id %d" % mp.get_unique_id())
-	_log("Conectado ao host")
+	if _handoff.get("role", "") == "client":
+		_handoff = {}
+		_log("Conectado ao novo host")
+	else:
+		_log("Conectado ao host")
 	session_started.emit(false)
 	peers_changed.emit()
 
@@ -500,7 +659,7 @@ func _handle_connection_failed() -> void:
 	last_error = "Não foi possível conectar ao host"
 	var keep := _reconnecting
 	_teardown_transport()
-	if keep and auto_reconnect and not _no_retry and _reconnect_attempt < RECONNECT_DELAYS.size():
+	if keep and (auto_reconnect or _handoff.get("role", "") == "client") and not _no_retry and _reconnect_attempt < RECONNECT_DELAYS.size():
 		_schedule_reconnect()
 	else:
 		_set_state("error", last_error)
@@ -513,13 +672,29 @@ func _handle_server_disconnected() -> void:
 	if _closing or mp == null:
 		return
 	var was_active := is_active_session
-	_log("Conexão com o host perdida", 2)
-	last_error = "Conexão com o host perdida"
+	# (only a committed handover changes what a lost connection means; a mere proposal is forgotten)
+	if _handoff.get("stage", "") == "proposed":
+		_handoff = {}
+	var role := String(_handoff.get("role", ""))
+	if role == "new_host":
+		_teardown_transport()
+		if was_active:
+			session_ended.emit("o host passou a sessão para você")
+			peers_changed.emit()
+		_open_after_handover()
+		return
+	if role == "client":
+		_log("O host antigo fechou a sessão; conectando ao novo host…")
+		last_error = ""
+		_reconnect_attempt = 0
+	else:
+		_log("Conexão com o host perdida", 2)
+		last_error = "Conexão com o host perdida"
 	_teardown_transport()
 	if was_active:
-		session_ended.emit(last_error)
+		session_ended.emit("troca de host" if role == "client" else last_error)
 		peers_changed.emit()
-	if auto_reconnect and not _no_retry and not _join_args.is_empty() and _reconnect_attempt < RECONNECT_DELAYS.size():
+	if (auto_reconnect or role == "client") and not _no_retry and not _join_args.is_empty() and _reconnect_attempt < RECONNECT_DELAYS.size():
 		_reconnecting = true
 		_schedule_reconnect()
 	else:
@@ -627,7 +802,7 @@ func _send_bytes(peer_id: int, bytes: PackedByteArray, reliable: bool, channel: 
 	packets_sent += 1
 	var err := mp.send_bytes(bytes, peer_id, mode, channel)
 	if err != OK and verbose:
-		_log("send_bytes -> %d falhou: %s" % [peer_id, error_string(err)], 1)
+		_log("send_bytes -> %d falhou: %s" % [peer_id, error_string(err)], 1, "send-fail:%d" % peer_id)
 
 func _on_peer_packet(sender: int, bytes: PackedByteArray) -> void:
 	bytes_received += bytes.size()
@@ -643,7 +818,7 @@ func _on_peer_packet(sender: int, bytes: PackedByteArray) -> void:
 	var reg: Variant = _handlers.get(t)
 	if reg == null:
 		if verbose:
-			_log("mensagem sem handler: " + t, 1)
+			_log("mensagem sem handler: " + t, 1, "nohandler:" + t)
 		return
 	var p: Dictionary = msg.get("p", {}) if msg.get("p", {}) is Dictionary else {}
 	match String(reg["kind"]):
@@ -749,7 +924,13 @@ func _on_control(sender: int, t: String, msg: Dictionary) -> void:
 			if is_hosting and peers.has(sender):
 				_merge_peer_info(sender, p)
 		GLCProtocol.C_NOTICE:
-			log_line.emit(String(p.get("text", "")), int(p.get("level", 0)))
+			_log(String(p.get("text", "")).left(500), clampi(int(p.get("level", 0)), 0, 1))
+		GLCProtocol.C_HANDOFF_PREP, GLCProtocol.C_HANDOFF, GLCProtocol.C_HANDOFF_CANCEL, GLCProtocol.C_HANDOFF_COMMIT:
+			if not is_hosting and sender == 1:
+				_on_handoff_message(t, p)
+		GLCProtocol.C_HANDOFF_ACK:
+			if is_hosting and peers.has(sender) and String(_handoff.get("role", "")) == "old_host" and String(p.get("id", "")) == String(_handoff.get("id", "")):
+				(_handoff.get("acks", {}) as Dictionary)[sender] = true
 
 func _merge_peer_info(id: int, info: Dictionary) -> void:
 	if not peers.has(id):
@@ -781,8 +962,12 @@ func _fail(msg: String, err: int) -> int:
 	_set_state("error", msg)
 	return err
 
-func _log(text: String, level: int = 0) -> void:
-	# (shown in the dock; engine warnings only in verbose mode, so the editor is not flooded with alerts)
-	if verbose and level == 2:
-		push_warning("[GLC] " + text)
+## Session messages go through GLCLog: repeated ones (a peer that keeps failing, refused scans...) are
+## counted and summarized instead of printed one by one. `key` groups messages that differ only in details.
+func _log(text: String, level: int = 0, key: String = "") -> void:
+	match level:
+		0:
+			GLCLog.info("sessão", text, key)
+		_:
+			GLCLog.warn("sessão", text, key)
 	log_line.emit(text, level)

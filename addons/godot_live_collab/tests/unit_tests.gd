@@ -694,3 +694,592 @@ func test_ot_unicode() -> String:
 	if op.apply(a) != b:
 		return "unicode diff roundtrip failed"
 	return ""
+
+# ------------------------------------------------------------------ diff3 (line merge)
+
+func _lcs_len_dp(a: PackedStringArray, b: PackedStringArray) -> int:
+	var prev := PackedInt32Array()
+	prev.resize(b.size() + 1)
+	prev.fill(0)
+	for i in a.size():
+		var cur := PackedInt32Array()
+		cur.resize(b.size() + 1)
+		cur.fill(0)
+		for j in b.size():
+			cur[j + 1] = prev[j] + 1 if a[i] == b[j] else maxi(prev[j + 1], cur[j])
+		prev = cur
+	return prev[b.size()]
+
+func _rand_lines(n: int, alphabet: int) -> PackedStringArray:
+	var out := PackedStringArray()
+	for i in n:
+		out.append("l%d" % _rng.randi_range(0, alphabet - 1))
+	return out
+
+func test_diff3_lcs_is_optimal() -> String:
+	for it in 400:
+		var a := _rand_lines(_rng.randi_range(0, 25), 4)
+		var b := _rand_lines(_rng.randi_range(0, 25), 4)
+		var pairs := GLCDiff3.lcs_pairs(a, b)
+		var li := -1
+		var lj := -1
+		for p in pairs:
+			if int(p[0]) <= li or int(p[1]) <= lj or a[p[0]] != b[p[1]]:
+				return "not a common subsequence: %s / %s -> %s" % [a, b, pairs]
+			li = p[0]
+			lj = p[1]
+		if pairs.size() != _lcs_len_dp(a, b):
+			return "not the longest (%d vs %d): %s / %s" % [pairs.size(), _lcs_len_dp(a, b), a, b]
+	return ""
+
+## Edits a copy of `base` only inside [from, to): replace, insert or delete lines.
+func _edit_region(base: PackedStringArray, from: int, to: int, tag: String) -> PackedStringArray:
+	var out := PackedStringArray()
+	for i in base.size():
+		if i >= from and i < to:
+			var r := _rng.randi_range(0, 2)
+			if r == 0:
+				out.append("%s_%d" % [tag, i])
+			elif r == 1:
+				out.append(base[i])
+				out.append("%s_new%d" % [tag, i])
+			# r == 2: deleted
+		else:
+			out.append(base[i])
+	return out
+
+func test_diff3_merge_properties() -> String:
+	for it in 300:
+		var base := PackedStringArray()
+		for i in _rng.randi_range(6, 40):
+			base.append("line %d" % i)   # unique lines: the disjoint edits below can never be ambiguous
+		var a := _edit_region(base, 0, base.size() / 2 - 1, "A")
+		var b := _edit_region(base, base.size() / 2 + 1, base.size(), "B")
+		# identities
+		if GLCDiff3.render_lines(GLCDiff3.merge(base, a, base)["hunks"]) != a:
+			return "merge(base, a, base) != a"
+		if GLCDiff3.render_lines(GLCDiff3.merge(base, base, b)["hunks"]) != b:
+			return "merge(base, base, b) != b"
+		var same := GLCDiff3.merge(base, a, a)
+		if not same["clean"] or GLCDiff3.render_lines(same["hunks"]) != a:
+			return "merge(base, a, a) != a"
+		# disjoint edits: clean, and both kept
+		var r := GLCDiff3.merge(base, a, b)
+		if not r["clean"]:
+			return "disjoint edits reported a conflict: %s | %s | %s" % [base, a, b]
+		var out := GLCDiff3.render_lines(r["hunks"])
+		var expect := GLCDiff3.render_lines(GLCDiff3.merge(base, a, base)["hunks"])
+		for l in a:
+			if l.begins_with("A_") and not out.has(l):
+				return "lost an edit of A"
+		for l in b:
+			if l.begins_with("B_") and not out.has(l):
+				return "lost an edit of B"
+		for l in base:
+			if a.has(l) and b.has(l) and not out.has(l):
+				return "lost a line both kept: " + l
+			if (not a.has(l) or not b.has(l)) and out.has(l):
+				return "kept a line one side deleted: " + l
+		if expect.size() == 0 and out.size() == 0:
+			pass
+	return ""
+
+func test_diff3_conflict_and_choices() -> String:
+	var base := "a\nb\nc\nd\n"
+	var mine := "a\nB mine\nc\nd\n"
+	var theirs := "a\nB theirs\nc\nD theirs\n"
+	var r := GLCDiff3.merge_text(base, mine, theirs, "Ana", "Bia")
+	if r["clean"] or int(r["conflicts"]) != 1:
+		return "expected exactly one conflict, got %s" % r["conflicts"]
+	var t := String(r["text"])
+	if not GLCDiff3.has_markers(t) or not t.contains("<<<<<<< seu (Ana)") or not t.contains(">>>>>>> deles (Bia)"):
+		return "markers missing: " + t
+	if not t.contains("D theirs"):
+		return "non-conflicting change of theirs lost"
+	if GLCDiff3.render_text(r, {0: "a"}) != "a\nB mine\nc\nD theirs\n":
+		return "choice a wrong: " + GLCDiff3.render_text(r, {0: "a"}).c_escape()
+	if GLCDiff3.render_text(r, {0: "b"}) != "a\nB theirs\nc\nD theirs\n":
+		return "choice b wrong"
+	if GLCDiff3.render_text(r, {0: "ab"}) != "a\nB mine\nB theirs\nc\nD theirs\n":
+		return "choice ab wrong"
+	if GLCDiff3.has_markers(GLCDiff3.render_text(r, {0: "b"})):
+		return "resolved text still has markers"
+	return ""
+
+func test_diff3_crlf_and_both_added() -> String:
+	var r := GLCDiff3.merge_text("x\r\ny\r\n", "x\r\nmine\r\ny\r\n", "x\ny\ntheirs\n")
+	if not r["clean"] or String(r["text"]) != "x\r\nmine\r\ny\r\ntheirs\r\n":
+		return "crlf merge wrong: " + String(r["text"]).c_escape()
+	# both sides created the file independently (no base): identical -> clean, different -> conflict
+	if not GLCDiff3.merge_text("", "same\n", "same\n")["clean"]:
+		return "identical new files should merge cleanly"
+	if GLCDiff3.merge_text("", "one\n", "two\n")["clean"]:
+		return "different new files must conflict"
+	return ""
+
+func test_diff3_large_file_is_fast() -> String:
+	var base := PackedStringArray()
+	for i in 20000:
+		base.append("var x%d := %d" % [i, i])
+	var a := base.duplicate()
+	var b := base.duplicate()
+	a[100] = "changed by a"
+	a.insert(5000, "inserted by a")
+	b[15000] = "changed by b"
+	b.remove_at(19000)
+	var t0 := Time.get_ticks_msec()
+	var r := GLCDiff3.merge(base, a, b)
+	var ms := Time.get_ticks_msec() - t0
+	if not r["clean"]:
+		return "large disjoint merge conflicted"
+	var out := GLCDiff3.render_lines(r["hunks"])
+	if out.size() != 20000 or out[100] != "changed by a" or not out.has("changed by b") or not out.has("inserted by a"):
+		return "large merge content wrong"
+	if ms > 3000:
+		return "large merge too slow: %d ms" % ms
+	# completely different files stay bounded and are reported as a conflict, nothing lost
+	var c := PackedStringArray()
+	for i in 4000:
+		c.append("other %d" % i)
+	var r2 := GLCDiff3.merge(base.slice(0, 4000), c, base.slice(0, 4000))
+	if not r2["clean"] or GLCDiff3.render_lines(r2["hunks"]) != c:
+		return "one-sided rewrite should apply cleanly"
+	return ""
+
+# ------------------------------------------------------------------ text scenes / resources
+
+const SCENE_BASE := """[gd_scene format=3]
+
+[ext_resource type="Script" path="res://p.gd" id="1_ku22l"]
+
+[sub_resource type="RectangleShape2D" id="RectangleShape2D_xhu3w"]
+size = Vector2(5, 6)
+
+[node name="Main" type="Node2D" unique_id=300823623]
+script = ExtResource("1_ku22l")
+
+[node name="Player" type="Sprite2D" parent="." unique_id=900460375]
+position = Vector2(1, 2)
+
+[node name="Shape" type="CollisionShape2D" parent="Player" unique_id=1619949541]
+shape = SubResource("RectangleShape2D_xhu3w")
+
+[node name="Lbl" type="Label" parent="." unique_id=392794701 groups=["ui"]]
+text = "line1
+[b]x[/b] \\"q\\""
+
+[connection signal="visibility_changed" from="Player" to="." method="_on_hit"]
+"""
+
+const THEME_BASE := """[gd_resource type="Theme" format=3]
+
+[resource]
+default_font_size = 20
+"""
+
+func _node_sec(text: String, name: String) -> Dictionary:
+	for sec in GLCTextResource.parse(text)["sections"]:
+		if sec["tag"] == "node" and GLCTextResource.unquote(GLCTextResource.attr(sec, "name")) == name:
+			return sec
+	return {}
+
+func _prop(sec: Dictionary, key: String) -> String:
+	for kv in sec.get("props", []):
+		if kv[0] == key:
+			return String(kv[1])
+	return "<none>"
+
+func test_tres_parse_write_roundtrip() -> String:
+	for t in [SCENE_BASE, THEME_BASE]:
+		var p := GLCTextResource.parse(t)
+		if not p["ok"]:
+			return "parse failed: " + String(p["error"])
+		var w := GLCTextResource.write(p["sections"])
+		if w != t:
+			return "roundtrip changed the text:\n%s\n----\n%s" % [t, w]
+		if not GLCTextResource.validate(t).is_empty():
+			return "valid file rejected: " + GLCTextResource.validate(t)
+	var lbl := _node_sec(SCENE_BASE, "Lbl")
+	if _prop(lbl, "text") != "\"line1\n[b]x[/b] \\\"q\\\"\"":
+		return "multi-line string value parsed wrong: " + _prop(lbl, "text")
+	if GLCTextResource.attr(lbl, "groups") != "[\"ui\"]":
+		return "bracketed header attribute parsed wrong"
+	if GLCTextResource.parse("[node name=\"x\"\nfoo = \"unterminated\n")["ok"]:
+		return "broken file accepted"
+	if GLCTextResource.validate(SCENE_BASE.replace("[node name=\"Player\" type=\"Sprite2D\" parent=\".\"", "[node name=\"Player\" type=\"Sprite2D\"")) == "":
+		return "two roots not detected"
+	if GLCTextResource.validate(SCENE_BASE.replace("ExtResource(\"1_ku22l\")", "ExtResource(\"9_zz\")")) == "":
+		return "dangling ExtResource not detected"
+	return ""
+
+func test_tscn_merge_independent_edits() -> String:
+	# mine: move Player, add Enemy (with a new script); theirs: change the label, rename Shape, add a texture
+	var mine := SCENE_BASE.replace("position = Vector2(1, 2)", "position = Vector2(50, 60)")
+	mine = mine.replace("[ext_resource type=\"Script\" path=\"res://p.gd\" id=\"1_ku22l\"]",
+		"[ext_resource type=\"Script\" path=\"res://p.gd\" id=\"1_ku22l\"]\n[ext_resource type=\"Script\" path=\"res://enemy.gd\" id=\"2_aaaaa\"]")
+	mine = mine.replace("[connection", "[node name=\"Enemy\" type=\"Node2D\" parent=\".\" unique_id=111]\nscript = ExtResource(\"2_aaaaa\")\n\n[connection")
+	var theirs := SCENE_BASE.replace("[b]x[/b]", "[i]y[/i]").replace("name=\"Shape\"", "name=\"Hitbox\"")
+	theirs = theirs.replace("[ext_resource type=\"Script\" path=\"res://p.gd\" id=\"1_ku22l\"]",
+		"[ext_resource type=\"Script\" path=\"res://p.gd\" id=\"1_ku22l\"]\n[ext_resource type=\"Texture2D\" path=\"res://icon.svg\" id=\"2_aaaaa\"]")
+	theirs = theirs.replace("position = Vector2(1, 2)", "position = Vector2(1, 2)\ntexture = ExtResource(\"2_aaaaa\")")
+	var r := GLCTextResource.merge(SCENE_BASE, mine, theirs)
+	if not r["ok"] or not r["clean"]:
+		return "expected a clean merge: %s %s" % [r["error"], r["conflicts"]]
+	var t := String(r["text"])
+	var err := GLCTextResource.validate(t)
+	if not err.is_empty():
+		return "merged file invalid (%s):\n%s" % [err, t]
+	var player := _node_sec(t, "Player")
+	if _prop(player, "position") != "Vector2(50, 60)":
+		return "my move lost"
+	if not _node_sec(t, "Hitbox").has("tag") or _node_sec(t, "Shape").has("tag"):
+		return "their rename lost"
+	if GLCTextResource.attr(_node_sec(t, "Hitbox"), "parent") != "\"Player\"":
+		return "renamed node lost its parent"
+	if not _prop(_node_sec(t, "Lbl"), "text").contains("[i]y[/i]"):
+		return "their label change lost"
+	# both added an ext_resource with the same local id "2_aaaaa": the ids must be told apart again
+	var tex_ref := _prop(player, "texture")
+	var enemy_ref := _prop(_node_sec(t, "Enemy"), "script")
+	if tex_ref == enemy_ref or tex_ref == "<none>" or enemy_ref == "<none>":
+		return "ext_resource id clash not resolved: %s / %s\n%s" % [tex_ref, enemy_ref, t]
+	var ids := {}
+	for sec in GLCTextResource.parse(t)["sections"]:
+		if sec["tag"] == "ext_resource":
+			ids[GLCTextResource.unquote(GLCTextResource.attr(sec, "id"))] = GLCTextResource.unquote(GLCTextResource.attr(sec, "path"))
+	if ids.get(tex_ref.trim_prefix("ExtResource(\"").trim_suffix("\")"), "") != "res://icon.svg":
+		return "texture points at the wrong resource: " + tex_ref
+	if ids.get(enemy_ref.trim_prefix("ExtResource(\"").trim_suffix("\")"), "") != "res://enemy.gd":
+		return "enemy script points at the wrong resource: " + enemy_ref
+	# merging is symmetric in content
+	var r2 := GLCTextResource.merge(SCENE_BASE, theirs, mine)
+	if not r2["clean"] or not GLCTextResource.equivalent(String(r2["text"]), t):
+		return "merge(base, theirs, mine) differs from merge(base, mine, theirs)"
+	return ""
+
+func test_tscn_merge_conflict_and_choice() -> String:
+	var mine := SCENE_BASE.replace("position = Vector2(1, 2)", "position = Vector2(7, 7)")
+	var theirs := SCENE_BASE.replace("position = Vector2(1, 2)", "position = Vector2(9, 9)").replace("size = Vector2(5, 6)", "size = Vector2(8, 8)")
+	var r := GLCTextResource.merge(SCENE_BASE, mine, theirs)
+	if r["clean"] or (r["conflicts"] as Array).size() != 1:
+		return "expected one conflict: %s" % [r["conflicts"]]
+	var c: Dictionary = r["conflicts"][0]
+	if c["field"] != "position" or c["a"] != "Vector2(7, 7)" or c["b"] != "Vector2(9, 9)" or c["base"] != "Vector2(1, 2)":
+		return "conflict description wrong: %s" % c
+	if _prop(_node_sec(String(r["text"]), "Player"), "position") != "Vector2(7, 7)":
+		return "default must keep mine"
+	if not String(r["text"]).contains("size = Vector2(8, 8)"):
+		return "their non-conflicting change lost"
+	var r2 := GLCTextResource.merge(SCENE_BASE, mine, theirs, {c["id"]: "b"})
+	if _prop(_node_sec(String(r2["text"]), "Player"), "position") != "Vector2(9, 9)":
+		return "choice b not applied"
+	return ""
+
+func test_tscn_merge_delete_vs_modify() -> String:
+	# mine deletes Player (and its child Shape); theirs edits Shape and adds a child under Player
+	var mine := SCENE_BASE.replace("[node name=\"Player\" type=\"Sprite2D\" parent=\".\" unique_id=900460375]\nposition = Vector2(1, 2)\n\n", "")
+	mine = mine.replace("[node name=\"Shape\" type=\"CollisionShape2D\" parent=\"Player\" unique_id=1619949541]\nshape = SubResource(\"RectangleShape2D_xhu3w\")\n\n", "")
+	mine = mine.replace("[connection signal=\"visibility_changed\" from=\"Player\" to=\".\" method=\"_on_hit\"]\n", "")
+	var theirs := SCENE_BASE.replace("[node name=\"Lbl\"", "[node name=\"Gun\" type=\"Node2D\" parent=\"Player\" unique_id=222]\n\n[node name=\"Lbl\"")
+	var r := GLCTextResource.merge(SCENE_BASE, mine, theirs)
+	if r["clean"]:
+		return "delete vs new child must be reported"
+	var t := String(r["text"])
+	if not GLCTextResource.validate(t).is_empty():
+		return "result invalid: " + GLCTextResource.validate(t)
+	if not _node_sec(t, "Gun").has("tag") or not _node_sec(t, "Player").has("tag"):
+		return "their new node (or its parent) was lost:\n" + t
+	if _node_sec(t, "Shape").has("tag"):
+		return "untouched child of a deleted node should stay deleted"
+	# plain delete (theirs untouched) is clean
+	var r2 := GLCTextResource.merge(SCENE_BASE, mine, SCENE_BASE)
+	if not r2["clean"] or _node_sec(String(r2["text"]), "Player").has("tag"):
+		return "a one-sided deletion should merge cleanly"
+	if String(r2["text"]).contains("[connection"):
+		return "connection to a deleted node kept"
+	# delete vs modify of the same node: kept by default, deleted on request
+	var theirs2 := SCENE_BASE.replace("position = Vector2(1, 2)", "position = Vector2(3, 3)")
+	var r3 := GLCTextResource.merge(SCENE_BASE, mine, theirs2)
+	if r3["clean"] or not _node_sec(String(r3["text"]), "Player").has("tag"):
+		return "modified node must survive a delete by default"
+	var del_id := ""
+	for c in r3["conflicts"]:
+		if String(c["id"]).ends_with("|del"):
+			del_id = c["id"]
+	var r4 := GLCTextResource.merge(SCENE_BASE, mine, theirs2, {del_id: "a"})
+	if _node_sec(String(r4["text"]), "Player").has("tag"):
+		return "choosing my deletion did not delete"
+	return ""
+
+func test_tscn_merge_reparent_rename_and_order() -> String:
+	# mine: rename Player -> Hero (the connection must follow), theirs: move Lbl under Player, add a node at the end
+	var mine := SCENE_BASE.replace("name=\"Player\"", "name=\"Hero\"").replace("parent=\"Player\"", "parent=\"Hero\"").replace("from=\"Player\"", "from=\"Hero\"")
+	var theirs := SCENE_BASE.replace("[node name=\"Lbl\" type=\"Label\" parent=\".\"", "[node name=\"Lbl\" type=\"Label\" parent=\"Player\"")
+	theirs = theirs.replace("[connection", "[node name=\"Last\" type=\"Node\" parent=\".\" unique_id=333]\n\n[connection")
+	var r := GLCTextResource.merge(SCENE_BASE, mine, theirs)
+	if not r["clean"]:
+		return "expected clean: %s" % [r["conflicts"]]
+	var t := String(r["text"])
+	if GLCTextResource.attr(_node_sec(t, "Lbl"), "parent") != "\"Hero\"":
+		return "reparent under a renamed node wrong:\n" + t
+	if not t.contains("from=\"Hero\""):
+		return "connection did not follow the rename"
+	var names: Array = []
+	for sec in GLCTextResource.parse(t)["sections"]:
+		if sec["tag"] == "node":
+			names.append(GLCTextResource.unquote(GLCTextResource.attr(sec, "name")))
+	if names != ["Main", "Hero", "Shape", "Lbl", "Last"]:
+		return "node order wrong: %s" % [names]
+	return ""
+
+func test_tscn_merge_old_file_without_unique_ids() -> String:
+	# base saved by an older Godot (no unique_id); both sides re-saved with 4.6+ (ids added) and edited
+	var old := SCENE_BASE
+	for id in ["300823623", "900460375", "1619949541", "392794701"]:
+		old = old.replace(" unique_id=" + id, "")
+	var mine := SCENE_BASE.replace("position = Vector2(1, 2)", "position = Vector2(2, 2)")
+	var theirs := SCENE_BASE.replace("size = Vector2(5, 6)", "size = Vector2(1, 1)")
+	var r := GLCTextResource.merge(old, mine, theirs)
+	if not r["clean"]:
+		return "unique_id upgrade seen as conflicts: %s" % [r["conflicts"]]
+	var t := String(r["text"])
+	if not t.contains("position = Vector2(2, 2)") or not t.contains("size = Vector2(1, 1)") or not t.contains("unique_id=900460375"):
+		return "merge across the unique_id upgrade wrong:\n" + t
+	return ""
+
+func test_tres_merge_resource_properties() -> String:
+	var mine := THEME_BASE.replace("default_font_size = 20", "default_font_size = 20\ndefault_base_scale = 2.0")
+	var theirs := THEME_BASE.replace("default_font_size = 20", "default_font_size = 24")
+	var r := GLCTextResource.merge(THEME_BASE, mine, theirs)
+	if not r["clean"] or not String(r["text"]).contains("default_font_size = 24") or not String(r["text"]).contains("default_base_scale = 2.0"):
+		return "tres merge wrong: " + String(r["text"])
+	return ""
+
+## The merged text must be a scene Godot itself can load and instance.
+func test_tscn_merge_result_loads_in_godot() -> String:
+	var dir := "res://.glc_unit_tmp"
+	DirAccess.make_dir_recursive_absolute(dir)
+	var f := FileAccess.open(dir + "/p.gd", FileAccess.WRITE)
+	f.store_string("extends Node2D\nfunc _on_hit():\n\tpass\n")
+	f.close()
+	var base := SCENE_BASE.replace("res://p.gd", dir + "/p.gd")
+	var mine := base.replace("position = Vector2(1, 2)", "position = Vector2(50, 60)").replace("[connection", "[node name=\"Enemy\" type=\"Node2D\" parent=\"Player\" unique_id=111]\n\n[connection")
+	var theirs := base.replace("name=\"Shape\"", "name=\"Hitbox\"").replace("size = Vector2(5, 6)", "size = Vector2(9, 9)")
+	var r := GLCTextResource.merge(base, mine, theirs)
+	if not r["clean"]:
+		return "expected clean: %s" % [r["conflicts"]]
+	var path := dir + "/merged.tscn"
+	var w := FileAccess.open(path, FileAccess.WRITE)
+	w.store_string(String(r["text"]))
+	w.close()
+	var ps: PackedScene = ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE)
+	if ps == null:
+		return "Godot could not load the merged scene:\n" + String(r["text"])
+	var root := ps.instantiate()
+	var ok := root != null and root.get_node_or_null("Player/Enemy") != null and root.get_node_or_null("Player/Hitbox") != null
+	var msg := ""
+	if not ok:
+		msg = "merged scene has the wrong tree"
+	elif (root.get_node("Player") as Node2D).position != Vector2(50, 60):
+		msg = "position lost after load"
+	elif ((root.get_node("Player/Hitbox") as CollisionShape2D).shape as RectangleShape2D).size != Vector2(9, 9):
+		msg = "sub-resource change lost after load"
+	elif root.get_script() == null:
+		msg = "script reference lost"
+	if root != null:
+		root.free()
+	for fn in ["p.gd", "merged.tscn"]:
+		DirAccess.remove_absolute(dir + "/" + fn)
+	DirAccess.remove_absolute(dir)
+	return msg
+
+# ------------------------------------------------------------------ reconcile planning / sync base
+
+func test_reconcile_plan_matrix() -> String:
+	var P := GLCReconcilePlan
+	# [base, local, remote, has_base, expected action, expected kind]
+	var cases := [
+		["h1", "h1", "h1", true, P.SAME, ""],
+		["h1", "h1", "h2", true, P.PULL, ""],
+		["h1", "h2", "h1", true, P.PUSH, ""],
+		["h1", "h2", "h3", true, P.CONFLICT, "both_modified"],
+		["h1", "h2", "h2", true, P.SAME, ""],
+		["h1", "h1", "", true, P.DELETE_LOCAL, ""],
+		["h1", "", "h1", true, P.DELETE_REMOTE, ""],
+		["h1", "", "h2", true, P.CONFLICT, "delete_modify"],
+		["h1", "h2", "", true, P.CONFLICT, "modify_delete"],
+		["h1", "", "", true, P.FORGET, ""],
+		["", "h1", "", true, P.PUSH, ""],
+		["", "", "h1", true, P.PULL, ""],
+		["", "h1", "h2", true, P.CONFLICT, "both_added"],
+		["", "h1", "h2", false, P.CONFLICT, "no_base"],
+		["", "h1", "", false, P.PUSH, ""],
+		["", "", "h1", false, P.PULL, ""],
+	]
+	for c in cases:
+		var it := P.classify_one("res://a.gd", c[0], c[1], c[2], c[3])
+		if it["action"] != c[4] or String(it["kind"]) != c[5]:
+			return "case %s -> %s/%s" % [c, it["action"], it["kind"]]
+	# editor metadata never becomes a conflict: the host's copy wins
+	var m := P.classify_one("res://icon.png.import", "h1", "h2", "h3", true)
+	if m["action"] != P.PULL:
+		return "metadata conflict not resolved to the host's copy"
+	if P.classify_one("res://icon.png.import", "", "h2", "h3", false)["action"] != P.PULL:
+		return "first-sync metadata should come from the host"
+	var all := P.classify({"res://x": "1", "res://y": "1"}, {"res://x": "1", "res://y": "2", "res://z": "9"}, {"res://x": "3", "res://y": "1"})
+	var s := P.summary(all)
+	if s.get(P.PULL, 0) != 1 or s.get(P.PUSH, 0) != 2:
+		return "classify over a set wrong: %s" % s
+	return ""
+
+func test_sync_store_roundtrip_and_objects() -> String:
+	var dir := "res://.glc_unit_store"
+	var st := GLCSyncStore.new(dir)
+	st.load_state()
+	if st.has_base or not st.base.is_empty():
+		return "fresh store not empty"
+	var text := "extends Node\nvar a := 1\n".to_utf8_buffer()
+	var h := GLCSyncStore.sha256(text)
+	st.set_base("res://a.gd", h, text)
+	st.set_base("res://pic.png", "deadbeef")   # binary: only the hash is kept
+	st.mark_synced()
+	st.set_setting_base("application/config/name", 123)
+	st.add_history("res://a.gd", "teste", "detalhe", "")
+	st.save_state(true)
+	var st2 := GLCSyncStore.new(dir)
+	st2.load_state()
+	var ok := st2.has_base and st2.base_of("res://a.gd") == h and st2.base_of("res://pic.png") == "deadbeef" and int(st2.settings["application/config/name"]) == 123 and st2.history.size() == 1
+	var back := st2.get_object(h)
+	var msg := ""
+	if not ok:
+		msg = "index not persisted: %s" % [st2.base]
+	elif back != text:
+		msg = "stored ancestor differs"
+	elif st2.has_object("deadbeef"):
+		msg = "binary content should not be stored"
+	else:
+		st2.erase_base("res://a.gd")
+		if st2.collect_garbage() != 1 or st2.has_object(h):
+			msg = "garbage collection did not remove the unreferenced copy"
+	# cleanup
+	for sub in DirAccess.get_directories_at(dir + "/objects"):
+		for f in DirAccess.get_files_at(dir + "/objects/" + sub):
+			DirAccess.remove_absolute(dir + "/objects/" + sub + "/" + f)
+		DirAccess.remove_absolute(dir + "/objects/" + sub)
+	DirAccess.remove_absolute(dir + "/objects")
+	for f in DirAccess.get_files_at(dir):
+		DirAccess.remove_absolute(dir + "/" + f)
+	DirAccess.remove_absolute(dir)
+	return msg
+
+func test_file_merger_strategies() -> String:
+	var base := SCENE_BASE.to_utf8_buffer()
+	var mine := SCENE_BASE.replace("position = Vector2(1, 2)", "position = Vector2(4, 4)").to_utf8_buffer()
+	var theirs := SCENE_BASE.replace("size = Vector2(5, 6)", "size = Vector2(2, 2)").to_utf8_buffer()
+	var r := GLCFileMerger.merge("res://lvl.tscn", base, mine, theirs)
+	if r["method"] != "scene" or not r["clean"] or not String(r["text"]).contains("Vector2(4, 4)") or not String(r["text"]).contains("Vector2(2, 2)"):
+		return "scene strategy wrong: %s" % r["method"]
+	var rt := GLCFileMerger.merge("res://a.gd", "a\nb\nc\n".to_utf8_buffer(), "A\nb\nc\n".to_utf8_buffer(), "a\nb\nC\n".to_utf8_buffer())
+	if rt["method"] != "text" or not rt["clean"] or rt["text"] != "A\nb\nC\n":
+		return "text strategy wrong: %s" % [rt]
+	var bin := PackedByteArray([0, 1, 2, 3])
+	if GLCFileMerger.merge("res://x.png", bin, bin, PackedByteArray([0, 9])).get("method") != "binary":
+		return "binary must not be merged"
+	# a scene that cannot be parsed falls back to the line merge (and says why)
+	var broken := GLCFileMerger.merge("res://b.tscn", "[node name=\"x\"\n".to_utf8_buffer(), "[node name=\"x\"\na\n".to_utf8_buffer(), "[node name=\"x\"\nb\n".to_utf8_buffer())
+	if broken["method"] != "text" or String(broken["error"]).is_empty():
+		return "broken scene should fall back to lines with an explanation"
+	# text conflict + choices
+	var rc := GLCFileMerger.merge("res://n.txt", "x\n".to_utf8_buffer(), "mine\n".to_utf8_buffer(), "theirs\n".to_utf8_buffer())
+	if rc["clean"] or (rc["items"] as Array).size() != 1 or GLCFileMerger.fully_chosen(rc, {}):
+		return "text conflict not reported"
+	var rc2 := GLCFileMerger.merge("res://n.txt", "x\n".to_utf8_buffer(), "mine\n".to_utf8_buffer(), "theirs\n".to_utf8_buffer(), {0: "b"})
+	if rc2["text"] != "theirs\n" or not GLCFileMerger.fully_chosen(rc2, {0: "b"}):
+		return "text choice not applied: " + String(rc2["text"]).c_escape()
+	return ""
+
+func test_log_rate_limit() -> String:
+	GLCLog.reset_for_tests()
+	GLCLog.fake_now_ms = 1000
+	var seen: Array = []
+	var cb := func(e): seen.append(e)
+	GLCLog.add_listener(cb)
+	GLCLog.verbose = false
+	for i in 50:
+		GLCLog.debug("teste", "mensagem repetida")
+	if seen.size() != 1:
+		return "repeats inside the window must be counted, not emitted (%d)" % seen.size()
+	GLCLog.fake_now_ms = 1000 + GLCLog.REPEAT_WINDOW_MS + 1
+	GLCLog.flush_repeats(true)
+	if seen.size() != 2 or not String(seen[1]["msg"]).contains("49"):
+		return "summary of repeats missing: %s" % [seen]
+	GLCLog.debug("teste", "outra")
+	if seen.size() != 3:
+		return "different message suppressed"
+	GLCLog.fake_now_ms = -1
+	GLCLog.reset_for_tests()
+	return ""
+
+func test_chat_text_cleaning_and_links() -> String:
+	# control characters are removed, length is capped, edges trimmed
+	var dirty := "  oi\u0007 tudo\u001b bem?\n  "
+	if GLCChat._clean(dirty) != "oi tudo bem?":
+		return "clean: '%s'" % GLCChat._clean(dirty)
+	if GLCChat._clean("x".repeat(GLCChat.MAX_LEN + 50)).length() != GLCChat.MAX_LEN:
+		return "max length not applied"
+	# res:// paths become links, trailing punctuation stays outside, BBCode in the text is escaped
+	var bb := GLCChat.to_bbcode("veja res://levels/lvl.tscn, e [b]isso[/b].")
+	if not bb.contains("[url=res://levels/lvl.tscn]res://levels/lvl.tscn[/url],"):
+		return "link: " + bb
+	if bb.contains("[b]isso"):
+		return "bbcode not escaped: " + bb
+	if GLCChat.to_bbcode("sem links") != "sem links":
+		return "plain text changed"
+	return ""
+
+func test_menu_state_colors() -> String:
+	var idle := GLCMainMenu.state_color({"state": "idle"})
+	var ok := GLCMainMenu.state_color({"state": "connected"})
+	var conflict := GLCMainMenu.state_color({"state": "connected", "conflicts": 2})
+	var err := GLCMainMenu.state_color({"state": "error"})
+	if idle == ok or ok == conflict or ok == err or conflict == err:
+		return "states must have distinct colors"
+	return ""
+
+func test_settings_value_description() -> String:
+	var ev := InputEventKey.new()
+	ev.physical_keycode = KEY_SPACE
+	var action := {"deadzone": 0.2, "events": [ev]}
+	var d := GLCProjectSettingsSync.describe_value(action)
+	if not (d.begins_with("ação:") and d.contains("Space") and d.contains("0.2")):
+		return "input action: " + d
+	if GLCProjectSettingsSync.describe_value(null) != "(padrão)":
+		return "null should read as default"
+	if GLCProjectSettingsSync.describe_value(980.0) != "980.0":
+		return "number: " + GLCProjectSettingsSync.describe_value(980.0)
+	var long := GLCProjectSettingsSync.describe_value("x".repeat(500))
+	if long.length() > 302 or not long.ends_with("…"):
+		return "long values must be cut: %d" % long.length()
+	return ""
+
+## Pending settings decisions are stored with var_to_str: an input action (InputEvent objects) must come
+## back intact, or "keep mine" after an editor restart would apply a broken action.
+func test_pending_setting_value_roundtrip() -> String:
+	var ev := InputEventKey.new()
+	ev.physical_keycode = KEY_J
+	ev.ctrl_pressed = true
+	var mb := InputEventMouseButton.new()
+	mb.button_index = MOUSE_BUTTON_RIGHT
+	var v := {"deadzone": 0.3, "events": [ev, mb]}
+	var back: Variant = str_to_var(var_to_str(v))
+	if not (back is Dictionary) or (back["events"] as Array).size() != 2:
+		return "structure lost: %s" % [back]
+	var e0: Variant = back["events"][0]
+	var e1: Variant = back["events"][1]
+	if not (e0 is InputEventKey and e0.physical_keycode == KEY_J and e0.ctrl_pressed):
+		return "key event lost: %s" % [e0]
+	if not (e1 is InputEventMouseButton and e1.button_index == MOUSE_BUTTON_RIGHT):
+		return "mouse event lost: %s" % [e1]
+	if not is_equal_approx(float(back["deadzone"]), 0.3):
+		return "deadzone lost"
+	return ""
